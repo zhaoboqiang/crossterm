@@ -66,6 +66,12 @@
 
 ## Fixed 🐛
 
+- Windows: Shift, Ctrl, Alt and the Windows keys pressed on their own are reported as
+  `KeyCode::Modifier` with the side of the keyboard, instead of being dropped
+- Windows: Caps Lock, Num Lock, Scroll Lock, Menu and the keypad's Begin key are reported, instead
+  of being dropped for producing no character
+- Windows: `KeyEventState::KEYPAD` is set for keys of the numeric keypad, which tells the keypad's
+  Enter and digits apart from the main row's
 - Fix `terminal::size` and `Event::Resize` on Windows reporting `65535` when the console reports
   a zero or negative dimension, such as a zero-height window (#578, #786). Negative dimensions now
   report `0`.

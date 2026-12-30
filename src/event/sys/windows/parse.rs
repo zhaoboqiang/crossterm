@@ -1,20 +1,25 @@
 use crossterm_winapi::{ControlKeyState, EventFlags, KeyEventRecord, ScreenBuffer};
 use winapi::um::{
     wincon::{
-        CAPSLOCK_ON, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
-        SHIFT_PRESSED,
+        CAPSLOCK_ON, ENHANCED_KEY, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
+        RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
     },
     winuser::{
-        GetForegroundWindow, GetKeyboardLayout, GetWindowThreadProcessId, ToUnicodeEx, VK_BACK,
-        VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT,
-        VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-        VK_TAB, VK_UP,
+        GetForegroundWindow, GetKeyboardLayout, GetWindowThreadProcessId, ToUnicodeEx, VK_APPS,
+        VK_BACK, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+        VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
+        VK_NUMPAD9, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB, VK_UP,
     },
 };
 
 use crate::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, ModifierKeyCode,
+    MouseButton, MouseEvent, MouseEventKind,
 };
+
+/// Set-1 scan code of the right Shift key. The console reports both Shift keys as `VK_SHIFT`;
+/// only the scan code tells them apart (the left one is `0x2A`).
+const SCAN_RIGHT_SHIFT: u16 = 0x36;
 
 #[derive(Default)]
 pub struct MouseButtonsPressed {
@@ -34,6 +39,7 @@ pub(crate) fn handle_mouse_event(
     None
 }
 
+#[derive(Debug)]
 enum WindowsKeyEvent {
     KeyEvent(KeyEvent),
     Surrogate(u16),
@@ -228,8 +234,37 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         return None;
     }
 
+    // Shift, Ctrl and Alt pressed on their own, the Windows keys and the lock keys produce no
+    // character; they are keys all the same and get an event like any other.
     let parse_result = match virtual_key_code {
-        VK_SHIFT | VK_CONTROL | VK_MENU => None,
+        VK_SHIFT => Some(KeyCode::Modifier(
+            if key_event.virtual_scan_code == SCAN_RIGHT_SHIFT {
+                ModifierKeyCode::RightShift
+            } else {
+                ModifierKeyCode::LeftShift
+            },
+        )),
+        VK_CONTROL => Some(KeyCode::Modifier(
+            if key_event.control_key_state.has_state(RIGHT_CTRL_PRESSED) {
+                ModifierKeyCode::RightControl
+            } else {
+                ModifierKeyCode::LeftControl
+            },
+        )),
+        VK_MENU => Some(KeyCode::Modifier(
+            if key_event.control_key_state.has_state(RIGHT_ALT_PRESSED) {
+                ModifierKeyCode::RightAlt
+            } else {
+                ModifierKeyCode::LeftAlt
+            },
+        )),
+        VK_LWIN => Some(KeyCode::Modifier(ModifierKeyCode::LeftSuper)),
+        VK_RWIN => Some(KeyCode::Modifier(ModifierKeyCode::RightSuper)),
+        VK_CAPITAL => Some(KeyCode::CapsLock),
+        VK_NUMLOCK => Some(KeyCode::NumLock),
+        VK_SCROLL => Some(KeyCode::ScrollLock),
+        VK_APPS => Some(KeyCode::Menu),
+        VK_CLEAR => Some(KeyCode::KeypadBegin),
         VK_BACK => Some(KeyCode::Backspace),
         VK_ESCAPE => Some(KeyCode::Esc),
         // ConPTY passes on terminal replies and unrecognized escape sequences one character at a
@@ -292,11 +327,63 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         } else {
             KeyEventKind::Release
         };
-        let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind);
+        let state = if is_keypad_key(key_event) {
+            KeyEventState::KEYPAD
+        } else {
+            KeyEventState::empty()
+        };
+        // A modifier's own event reports it as held, as it does under the Kitty keyboard protocol.
+        let modifiers = modifiers | own_modifier(&key_code);
+        let key_event = KeyEvent::new_with_kind_and_state(key_code, modifiers, kind, state);
         return Some(WindowsKeyEvent::KeyEvent(key_event));
     }
 
     None
+}
+
+/// Whether the record is for a key of the numeric keypad.
+///
+/// The console reports the keypad's Enter and `/` like their main-row twins (same virtual-key and
+/// scan codes) and only sets the enhanced-key flag for the keypad one. Every other keypad key
+/// shares its scan code with a key of the navigation cluster, which is enhanced while the keypad
+/// is not — so the keypad is recognised with or without Num Lock.
+fn is_keypad_key(key_event: &KeyEventRecord) -> bool {
+    const SCAN_ENTER: u16 = 0x1C;
+    const SCAN_SLASH: u16 = 0x35;
+    const SCAN_KEYPAD_FIRST: u16 = 0x47;
+    const SCAN_KEYPAD_LAST: u16 = 0x53;
+
+    let enhanced = key_event.control_key_state.has_state(ENHANCED_KEY);
+    match key_event.virtual_scan_code {
+        SCAN_ENTER | SCAN_SLASH => enhanced,
+        SCAN_KEYPAD_FIRST..=SCAN_KEYPAD_LAST => !enhanced,
+        _ => false,
+    }
+}
+
+/// The modifier a `KeyCode::Modifier` key stands for; empty for any other key.
+fn own_modifier(key_code: &KeyCode) -> KeyModifiers {
+    match key_code {
+        KeyCode::Modifier(ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift) => {
+            KeyModifiers::SHIFT
+        }
+        KeyCode::Modifier(ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl) => {
+            KeyModifiers::CONTROL
+        }
+        KeyCode::Modifier(ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt) => {
+            KeyModifiers::ALT
+        }
+        KeyCode::Modifier(ModifierKeyCode::LeftSuper | ModifierKeyCode::RightSuper) => {
+            KeyModifiers::SUPER
+        }
+        KeyCode::Modifier(ModifierKeyCode::LeftHyper | ModifierKeyCode::RightHyper) => {
+            KeyModifiers::HYPER
+        }
+        KeyCode::Modifier(ModifierKeyCode::LeftMeta | ModifierKeyCode::RightMeta) => {
+            KeyModifiers::META
+        }
+        _ => KeyModifiers::empty(),
+    }
 }
 
 /// Returns the ASCII letter for a Ctrl+letter key on any keyboard layout, or `None` for other keys.
@@ -429,7 +516,8 @@ fn parse_mouse_event_record(
 mod tests {
     use crossterm_winapi::InputRecord;
     use rstest::rstest;
-    use winapi::um::wincon::{INPUT_RECORD, KEY_EVENT};
+    use winapi::um::wincon::{INPUT_RECORD, KEY_EVENT, NUMLOCK_ON};
+    use winapi::um::winuser::{VK_ADD, VK_DECIMAL, VK_DIVIDE, VK_NUMPAD7};
 
     use super::*;
 
@@ -537,6 +625,157 @@ mod tests {
 
     fn key_record(virtual_key_code: i32, unit: u16, key_down: bool) -> KeyEventRecord {
         key_record_with_state(virtual_key_code, unit, key_down, 0)
+    }
+
+    /// A key record with its scan code, which is all that tells the two Shift keys and the keys
+    /// of the numeric keypad apart.
+    fn key_record_scanned(
+        virtual_key_code: i32,
+        scan_code: u16,
+        unit: u16,
+        key_down: bool,
+        control_key_state: u32,
+    ) -> KeyEventRecord {
+        KeyEventRecord {
+            virtual_scan_code: scan_code,
+            ..key_record_with_state(virtual_key_code, unit, key_down, control_key_state)
+        }
+    }
+
+    /// The key event the record parses to; panics with the parse result if it is not one.
+    fn key_event(record: KeyEventRecord) -> KeyEvent {
+        match parse_key_event_record(&record) {
+            Some(WindowsKeyEvent::KeyEvent(event)) => event,
+            other => panic!("expected a key event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shift_keys_are_reported_with_their_side() {
+        for (scan, code) in [
+            (0x2A, ModifierKeyCode::LeftShift),
+            (0x36, ModifierKeyCode::RightShift),
+        ] {
+            let event = key_event(key_record_scanned(VK_SHIFT, scan, 0, true, SHIFT_PRESSED));
+            assert_eq!(event.code, KeyCode::Modifier(code));
+            assert_eq!(event.modifiers, KeyModifiers::SHIFT);
+            assert!(event.is_press());
+
+            let event = key_event(key_record_scanned(VK_SHIFT, scan, 0, false, SHIFT_PRESSED));
+            assert_eq!(event.code, KeyCode::Modifier(code));
+            assert!(event.is_release());
+        }
+    }
+
+    #[test]
+    fn ctrl_and_alt_keys_are_reported_with_their_side() {
+        let event = key_event(key_record_scanned(
+            VK_CONTROL,
+            0x1D,
+            0,
+            true,
+            LEFT_CTRL_PRESSED,
+        ));
+        assert_eq!(event.code, KeyCode::Modifier(ModifierKeyCode::LeftControl));
+        assert_eq!(event.modifiers, KeyModifiers::CONTROL);
+        let event = key_event(key_record_scanned(
+            VK_CONTROL,
+            0x1D,
+            0,
+            true,
+            RIGHT_CTRL_PRESSED,
+        ));
+        assert_eq!(event.code, KeyCode::Modifier(ModifierKeyCode::RightControl));
+
+        let event = key_event(key_record_scanned(VK_MENU, 0x38, 0, true, LEFT_ALT_PRESSED));
+        assert_eq!(event.code, KeyCode::Modifier(ModifierKeyCode::LeftAlt));
+        assert_eq!(event.modifiers, KeyModifiers::ALT);
+        let event = key_event(key_record_scanned(
+            VK_MENU,
+            0x38,
+            0,
+            true,
+            RIGHT_ALT_PRESSED,
+        ));
+        assert_eq!(event.code, KeyCode::Modifier(ModifierKeyCode::RightAlt));
+    }
+
+    #[test]
+    fn windows_menu_and_lock_keys_are_reported() {
+        for (virtual_key_code, scan, code) in [
+            (VK_LWIN, 0x5B, KeyCode::Modifier(ModifierKeyCode::LeftSuper)),
+            (
+                VK_RWIN,
+                0x5C,
+                KeyCode::Modifier(ModifierKeyCode::RightSuper),
+            ),
+            (VK_CAPITAL, 0x3A, KeyCode::CapsLock),
+            (VK_NUMLOCK, 0x45, KeyCode::NumLock),
+            (VK_SCROLL, 0x46, KeyCode::ScrollLock),
+            (VK_APPS, 0x5D, KeyCode::Menu),
+            // Numpad 5 with Num Lock off.
+            (VK_CLEAR, 0x4C, KeyCode::KeypadBegin),
+        ] {
+            let event = key_event(key_record_scanned(virtual_key_code, scan, 0, true, 0));
+            assert_eq!(event.code, code);
+            assert!(event.is_press());
+        }
+    }
+
+    #[test]
+    fn keypad_keys_carry_the_keypad_state() {
+        let keypad = |virtual_key_code, scan, unit, state| {
+            let event = key_event(key_record_scanned(
+                virtual_key_code,
+                scan,
+                unit,
+                true,
+                state,
+            ));
+            assert_eq!(event.state, KeyEventState::KEYPAD);
+            event.code
+        };
+        let main = |virtual_key_code, scan, unit, state| {
+            let event = key_event(key_record_scanned(
+                virtual_key_code,
+                scan,
+                unit,
+                true,
+                state,
+            ));
+            assert_eq!(event.state, KeyEventState::empty());
+            event.code
+        };
+
+        // Enter and `/` are told apart by the enhanced-key flag only.
+        assert_eq!(
+            keypad(VK_RETURN, 0x1C, '\r' as u16, ENHANCED_KEY),
+            KeyCode::Enter
+        );
+        assert_eq!(main(VK_RETURN, 0x1C, '\r' as u16, 0), KeyCode::Enter);
+        assert_eq!(
+            keypad(VK_DIVIDE, 0x35, '/' as u16, ENHANCED_KEY),
+            KeyCode::Char('/')
+        );
+        assert_eq!(main(0xBF, 0x35, '/' as u16, 0), KeyCode::Char('/'));
+
+        // The other keypad keys share scan codes with the navigation cluster.
+        assert_eq!(
+            keypad(VK_NUMPAD7, 0x47, '7' as u16, NUMLOCK_ON),
+            KeyCode::Char('7')
+        );
+        assert_eq!(main(0x37, 0x08, '7' as u16, 0), KeyCode::Char('7'));
+        assert_eq!(
+            keypad(VK_ADD, 0x4E, '+' as u16, NUMLOCK_ON),
+            KeyCode::Char('+')
+        );
+        assert_eq!(
+            keypad(VK_DECIMAL, 0x53, '.' as u16, NUMLOCK_ON),
+            KeyCode::Char('.')
+        );
+        // Numpad 7 with Num Lock off is a Home press — from the keypad.
+        assert_eq!(keypad(VK_HOME, 0x47, 0, 0), KeyCode::Home);
+        assert_eq!(main(VK_HOME, 0x47, 0, ENHANCED_KEY), KeyCode::Home);
     }
 
     fn key_record_with_state(

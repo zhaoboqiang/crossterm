@@ -29,7 +29,8 @@ bitflags! {
     ///
     /// **Note:** This state can only be read if
     /// [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
-    /// [`PushKeyboardEnhancementFlags`].
+    /// [`PushKeyboardEnhancementFlags`]. On Windows, [`KeyEventState::KEYPAD`] is set for keys of
+    /// the numeric keypad regardless.
     #[derive(Debug, PartialOrd, Ord, PartialEq, Eq, Clone, Copy, Hash)]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(transparent))]
     pub struct KeyEventState: u8 {
@@ -129,8 +130,9 @@ pub struct KeyEvent {
     pub kind: KeyEventKind,
     /// Keyboard state.
     ///
-    /// Only set if [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
-    /// [`PushKeyboardEnhancementFlags`].
+    /// - Unix: only set if [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled
+    ///   with [`PushKeyboardEnhancementFlags`].
+    /// - Windows: [`KeyEventState::KEYPAD`] for keys of the numeric keypad, nothing else.
     pub state: KeyEventState,
 }
 
