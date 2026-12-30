@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crossterm_winapi::{ControlKeyState, EventFlags, KeyEventRecord, ScreenBuffer};
 use winapi::um::{
     wincon::{
@@ -361,6 +363,33 @@ fn is_keypad_key(key_event: &KeyEventRecord) -> bool {
     }
 }
 
+/// Whether a key record releases a key whose press was never read.
+///
+/// The console hands a new program the key-up of the Enter that launched it, and a key released
+/// after a focus loss has no press to pair with either. Such a release is dropped, so an app sees
+/// releases only for presses it has seen. Keys are identified by virtual-key code, scan code and
+/// the enhanced-key flag — which is all that tells the keypad's Enter from the main one — as the
+/// released character differs from the pressed one under Shift.
+///
+/// An Alt release that carries a character is not the release of a key but an Alt code or a pasted
+/// character — the only record that carries it — and is kept.
+pub(crate) fn is_unpaired_release(
+    key_event: &KeyEventRecord,
+    pressed: &mut HashSet<(u16, u16, bool)>,
+) -> bool {
+    let key = (
+        key_event.virtual_key_code,
+        key_event.virtual_scan_code,
+        key_event.control_key_state.has_state(ENHANCED_KEY),
+    );
+    if key_event.key_down {
+        pressed.insert(key);
+        return false;
+    }
+    let carries_character = key_event.virtual_key_code == VK_MENU as u16 && key_event.u_char != 0;
+    !pressed.remove(&key) && !carries_character
+}
+
 /// The modifier a `KeyCode::Modifier` key stands for; empty for any other key.
 fn own_modifier(key_code: &KeyCode) -> KeyModifiers {
     match key_code {
@@ -514,6 +543,8 @@ fn parse_mouse_event_record(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use crossterm_winapi::InputRecord;
     use rstest::rstest;
     use winapi::um::wincon::{INPUT_RECORD, KEY_EVENT, NUMLOCK_ON};
@@ -720,6 +751,39 @@ mod tests {
             assert_eq!(event.code, code);
             assert!(event.is_press());
         }
+    }
+
+    #[test]
+    fn a_release_without_a_press_is_unpaired() {
+        let enter = |key_down| key_record_scanned(VK_RETURN, 0x1C, '\r' as u16, key_down, 0);
+        let mut pressed = HashSet::new();
+        // The key-up of the Enter that launched the program.
+        assert!(is_unpaired_release(&enter(false), &mut pressed));
+        assert!(!is_unpaired_release(&enter(true), &mut pressed));
+        assert!(!is_unpaired_release(&enter(false), &mut pressed));
+        // Released once more without a press in between.
+        assert!(is_unpaired_release(&enter(false), &mut pressed));
+
+        // Keys are told apart by the enhanced-key flag: numpad 7 (Num Lock off) and Home share
+        // their virtual-key and scan codes.
+        let mut pressed = HashSet::new();
+        assert!(!is_unpaired_release(
+            &key_record_scanned(VK_HOME, 0x47, 0, true, 0),
+            &mut pressed
+        ));
+        assert!(is_unpaired_release(
+            &key_record_scanned(VK_HOME, 0x47, 0, false, ENHANCED_KEY),
+            &mut pressed
+        ));
+    }
+
+    #[test]
+    fn an_alt_release_with_a_character_is_kept() {
+        let mut pressed = HashSet::new();
+        assert!(!is_unpaired_release(
+            &key_record_scanned(VK_MENU, 0x38, 0x00A5, false, LEFT_ALT_PRESSED),
+            &mut pressed
+        ));
     }
 
     #[test]

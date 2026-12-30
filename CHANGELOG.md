@@ -72,6 +72,8 @@
   of being dropped for producing no character
 - Windows: `KeyEventState::KEYPAD` is set for keys of the numeric keypad, which tells the keypad's
   Enter and digits apart from the main row's
+- Windows: a key release whose press was never read is dropped. The console hands a new program
+  the key-up of the Enter that launched it, which ended "press any key" screens at once
 - Fix `terminal::size` and `Event::Resize` on Windows reporting `65535` when the console reports
   a zero or negative dimension, such as a zero-height window (#578, #786). Negative dimensions now
   report `0`.

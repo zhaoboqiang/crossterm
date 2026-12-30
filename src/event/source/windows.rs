@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crossterm_winapi::{Console, Handle, InputRecord};
@@ -12,7 +13,7 @@ use crate::event::sys::Waker;
 use crate::event::{
     internal::InternalEvent,
     source::EventSource,
-    sys::windows::parse::{handle_key_event, handle_mouse_event},
+    sys::windows::parse::{handle_key_event, handle_mouse_event, is_unpaired_release},
     timeout::PollTimeout,
 };
 use crate::terminal::sys::console_dimension;
@@ -22,6 +23,9 @@ pub(crate) struct WindowsEventSource {
     poll: WinApiPoll,
     surrogate_buffer: Option<u16>,
     mouse_buttons_pressed: MouseButtonsPressed,
+    /// Virtual-key code, scan code and enhanced-key flag of the keys whose presses were read, so
+    /// that a release without one is dropped (see `parse::is_unpaired_release`).
+    pressed_keys: HashSet<(u16, u16, bool)>,
 }
 
 impl WindowsEventSource {
@@ -37,6 +41,7 @@ impl WindowsEventSource {
 
             surrogate_buffer: None,
             mouse_buttons_pressed: MouseButtonsPressed::default(),
+            pressed_keys: HashSet::new(),
         })
     }
 }
@@ -51,7 +56,13 @@ impl EventSource for WindowsEventSource {
                 if event_ready && number != 0 {
                     let event = match self.console.read_single_input_event()? {
                         InputRecord::KeyEvent(record) => {
-                            handle_key_event(record, &mut self.surrogate_buffer)
+                            // The key-up of the Enter that launched the program arrives as a
+                            // release without a press; don't pass it on as a key release.
+                            if is_unpaired_release(&record, &mut self.pressed_keys) {
+                                None
+                            } else {
+                                handle_key_event(record, &mut self.surrogate_buffer)
+                            }
                         }
                         InputRecord::MouseEvent(record) => {
                             let mouse_event =
