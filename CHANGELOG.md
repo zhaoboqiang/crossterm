@@ -74,6 +74,9 @@
   Enter and digits apart from the main row's
 - Windows: a key release whose press was never read is dropped. The console hands a new program
   the key-up of the Enter that launched it, which ended "press any key" screens at once
+- Windows: a buffer size record that repeats the known size is not an `Event::Resize`. The
+  console reports the size when a program enters the alternate screen, which reached apps as a
+  resize at startup
 - Fix `terminal::size` and `Event::Resize` on Windows reporting `65535` when the console reports
   a zero or negative dimension, such as a zero-height window (#578, #786). Negative dimensions now
   report `0`.

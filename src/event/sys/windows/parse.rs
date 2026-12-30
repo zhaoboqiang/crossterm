@@ -14,6 +14,8 @@ use winapi::um::{
     },
 };
 
+use crate::terminal::sys::console_dimension;
+
 use crate::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, ModifierKeyCode,
     MouseButton, MouseEvent, MouseEventKind,
@@ -361,6 +363,25 @@ fn is_keypad_key(key_event: &KeyEventRecord) -> bool {
         SCAN_KEYPAD_FIRST..=SCAN_KEYPAD_LAST => !enhanced,
         _ => false,
     }
+}
+
+/// The resize a buffer-size record stands for, or `None` when the size did not change.
+///
+/// Windows reports a buffer size when a program enters the alternate screen, with the size it
+/// already had. Only a change from the last known size — updated here — is a resize, as on Unix
+/// where the signal arrives for actual changes only. Both are in the terms of the console's size
+/// records, which also match the window's `srWindow` extents.
+///
+/// Returns the size as `Event::Resize` reports it.
+pub(crate) fn buffer_resize(
+    last_size: &mut Option<(i16, i16)>,
+    size: (i16, i16),
+) -> Option<(u16, u16)> {
+    if *last_size == Some(size) {
+        return None;
+    }
+    *last_size = Some(size);
+    Some((console_dimension(size.0), console_dimension(size.1)))
 }
 
 /// Whether a key record releases a key whose press was never read.
@@ -751,6 +772,25 @@ mod tests {
             assert_eq!(event.code, code);
             assert!(event.is_press());
         }
+    }
+
+    #[test]
+    fn a_buffer_size_record_for_the_known_size_is_not_a_resize() {
+        let mut last_size = Some((120, 30));
+        // Entering the alternate screen: the console reports the size it already had.
+        assert_eq!(buffer_resize(&mut last_size, (120, 30)), None);
+
+        let resized = buffer_resize(&mut last_size, (80, 25));
+        assert_eq!(
+            resized,
+            Some((console_dimension(80), console_dimension(25)))
+        );
+        // Reported once; the same size again is not another resize.
+        assert_eq!(buffer_resize(&mut last_size, (80, 25)), None);
+
+        // Before any size is known, the first one counts.
+        let mut last_size = None;
+        assert!(buffer_resize(&mut last_size, (80, 25)).is_some());
     }
 
     #[test]

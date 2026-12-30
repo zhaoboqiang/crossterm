@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crossterm_winapi::{Console, Handle, InputRecord};
+use crossterm_winapi::{Console, Handle, InputRecord, ScreenBuffer};
 
 use crate::event::{
     Event,
@@ -13,11 +13,11 @@ use crate::event::sys::Waker;
 use crate::event::{
     internal::InternalEvent,
     source::EventSource,
-    sys::windows::parse::{handle_key_event, handle_mouse_event, is_unpaired_release},
+    sys::windows::parse::{
+        buffer_resize, handle_key_event, handle_mouse_event, is_unpaired_release,
+    },
     timeout::PollTimeout,
 };
-use crate::terminal::sys::console_dimension;
-
 pub(crate) struct WindowsEventSource {
     console: Console,
     poll: WinApiPoll,
@@ -26,11 +26,22 @@ pub(crate) struct WindowsEventSource {
     /// Virtual-key code, scan code and enhanced-key flag of the keys whose presses were read, so
     /// that a release without one is dropped (see `parse::is_unpaired_release`).
     pressed_keys: HashSet<(u16, u16, bool)>,
+    /// The window size as of the last resize reported, in the terms of the console's size
+    /// records (`srWindow` extents), starting from the current one, so that the size the console
+    /// reports for the alternate screen is not a resize (see `parse::buffer_resize`).
+    known_size: Option<(i16, i16)>,
 }
 
 impl WindowsEventSource {
     pub(crate) fn new() -> std::io::Result<WindowsEventSource> {
         let console = Console::from(Handle::current_in_handle()?);
+        let known_size = ScreenBuffer::current()
+            .and_then(|buffer| buffer.info())
+            .ok()
+            .map(|info| {
+                let size = info.terminal_size();
+                (size.width, size.height)
+            });
         Ok(WindowsEventSource {
             console,
 
@@ -42,6 +53,7 @@ impl WindowsEventSource {
             surrogate_buffer: None,
             mouse_buttons_pressed: MouseButtonsPressed::default(),
             pressed_keys: HashSet::new(),
+            known_size,
         })
     }
 }
@@ -75,10 +87,10 @@ impl EventSource for WindowsEventSource {
 
                             mouse_event
                         }
-                        InputRecord::WindowBufferSizeEvent(record) => Some(Event::Resize(
-                            console_dimension(record.size.x),
-                            console_dimension(record.size.y),
-                        )),
+                        InputRecord::WindowBufferSizeEvent(record) => {
+                            buffer_resize(&mut self.known_size, (record.size.x, record.size.y))
+                                .map(|(columns, rows)| Event::Resize(columns, rows))
+                        }
                         InputRecord::FocusEvent(record) => {
                             let event = if record.set_focus {
                                 Event::FocusGained
